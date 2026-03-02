@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+# Global pre-commit hook
+# Ensures user.name and user.email are configured locally before committing.
+# If not configured:
+#   - Interactive TTY: presents a menu to select an identity
+#   - $AGENT set + non-interactive: prints error telling agent to set identity
+#   - Neither: falls through to git's default "please tell me who you are" error
+
+set -euo pipefail
+
+IDENTITIES_FILE="${HOME}/.config/git/identities.conf"
+
+# Sentinel values used as global placeholders (so git doesn't reject early)
+SENTINEL_NAME="UNCONFIGURED"
+SENTINEL_EMAIL="unconfigured@invalid"
+
+# Check if user.name and user.email are already set locally (and not sentinels)
+LOCAL_NAME="$(git config --local user.name 2>/dev/null || true)"
+LOCAL_EMAIL="$(git config --local user.email 2>/dev/null || true)"
+
+if [ -n "$LOCAL_NAME" ] && [ "$LOCAL_NAME" != "$SENTINEL_NAME" ] \
+   && [ -n "$LOCAL_EMAIL" ] && [ "$LOCAL_EMAIL" != "$SENTINEL_EMAIL" ]; then
+    # Already configured with a real identity, fall through to repo-local hook
+    exec_local_hook=true
+else
+    # Not configured - figure out what to do
+    if [ ! -f "$IDENTITIES_FILE" ]; then
+        echo "error: No identities configured at $IDENTITIES_FILE" >&2
+        echo "Run ~/.config/git/add-identity.sh to add one." >&2
+        exit 1
+    fi
+
+    # Parse identities (skip comments and blank lines)
+    mapfile -t IDENTITIES < <(grep -v '^\s*#' "$IDENTITIES_FILE" | grep -v '^\s*$')
+
+    if [ ${#IDENTITIES[@]} -eq 0 ]; then
+        echo "error: No identities found in $IDENTITIES_FILE" >&2
+        echo "Run ~/.config/git/add-identity.sh to add one." >&2
+        exit 1
+    fi
+
+    if { true < /dev/tty; } 2>/dev/null; then
+        # Interactive terminal - show menu
+        echo "" >&2
+        echo "No git identity configured for this repository." >&2
+        echo "Select an identity:" >&2
+        echo "" >&2
+
+        i=1
+        for entry in "${IDENTITIES[@]}"; do
+            IFS=':' read -r label username email gpg_key ssh_host <<< "$entry"
+            printf "  %d) [%s] %s <%s>\n" "$i" "$label" "$username" "$email" >&2
+            i=$((i + 1))
+        done
+
+        echo "" >&2
+        printf "Choice [1-%d]: " "${#IDENTITIES[@]}" >&2
+
+        # Read from terminal directly (stdin may be piped)
+        read -r choice < /dev/tty
+
+        if ! [[ "$choice" =~ ^[0-9]+$ ]] || [ "$choice" -lt 1 ] || [ "$choice" -gt ${#IDENTITIES[@]} ]; then
+            echo "error: Invalid selection." >&2
+            exit 1
+        fi
+
+        selected="${IDENTITIES[$((choice - 1))]}"
+        IFS=':' read -r label username email gpg_key ssh_host <<< "$selected"
+
+        git config --local user.name "$username"
+        git config --local user.email "$email"
+
+        if [ -n "$gpg_key" ]; then
+            git config --local user.signingkey "$gpg_key"
+            git config --local commit.gpgSign true
+            git config --local tag.gpgSign true
+        fi
+
+        # Rewrite GitHub remotes to use the SSH host alias for this identity
+        if [ -n "$ssh_host" ]; then
+            for remote in $(git remote); do
+                url="$(git remote get-url "$remote" 2>/dev/null || true)"
+                # Match HTTPS GitHub URLs
+                if [[ "$url" =~ ^https://github\.com/(.+)$ ]]; then
+                    new_url="git@${ssh_host}:${BASH_REMATCH[1]}"
+                    git remote set-url "$remote" "$new_url"
+                    echo "Rewrote remote '$remote': $url -> $new_url" >&2
+                # Match SSH GitHub URLs with wrong host
+                elif [[ "$url" =~ ^git@github\.com:(.+)$ ]]; then
+                    new_url="git@${ssh_host}:${BASH_REMATCH[1]}"
+                    git remote set-url "$remote" "$new_url"
+                    echo "Rewrote remote '$remote': $url -> $new_url" >&2
+                # Match SSH GitHub URLs with other aliases
+                elif [[ "$url" =~ ^git@github\.com-[^:]+:(.+)$ ]]; then
+                    new_url="git@${ssh_host}:${BASH_REMATCH[1]}"
+                    git remote set-url "$remote" "$new_url"
+                    echo "Rewrote remote '$remote': $url -> $new_url" >&2
+                fi
+            done
+        fi
+
+        echo "" >&2
+        echo "Identity set for this repository: [$label] $username <$email>" >&2
+        if [ -n "$gpg_key" ]; then
+            echo "GPG signing key: $gpg_key" >&2
+        fi
+        echo "Re-running commit..." >&2
+        echo "" >&2
+
+        # Abort this commit and re-run it so git picks up the new identity.
+        # Preserve the commit message from this attempt.
+        MSG_FILE="$(git rev-parse --git-dir)/MERGE_MSG"
+        # Re-exec the original commit command in the background isn't feasible,
+        # so we abort and tell git to retry. The simplest reliable approach:
+        # just exit 1 and have the user/agent retry. But we can do better —
+        # we can re-exec git commit with the same args automatically.
+        #
+        # Unfortunately pre-commit can't re-invoke the parent git process.
+        # Exit non-zero so the commit aborts, then the user just hits up+enter.
+        echo "Commit aborted (identity was not yet set when git started)." >&2
+        echo "Please re-run your commit command — your identity is now saved." >&2
+        echo "" >&2
+        exit 1
+    elif [ -n "${AGENT:-}" ]; then
+        # Non-interactive with $AGENT set - error with instructions
+        echo "error: No git identity configured for this repository." >&2
+        echo "" >&2
+        echo "The user needs to select a default identity for this repo." >&2
+        echo "Available identities:" >&2
+        for entry in "${IDENTITIES[@]}"; do
+            IFS=':' read -r label username email gpg_key ssh_host <<< "$entry"
+            echo "  [$label] $username <$email>" >&2
+        done
+        echo "" >&2
+        echo "To set an identity, run:" >&2
+        echo "  git config --local user.name \"<username>\"" >&2
+        echo "  git config --local user.email \"<email>\"" >&2
+        echo "  git config --local user.signingkey \"<gpg_key>\"" >&2
+        echo "  git config --local commit.gpgSign true" >&2
+        exit 1
+    else
+        # Non-interactive, no $AGENT - print git-style error and block
+        echo "" >&2
+        echo "*** Identity not configured for this repository." >&2
+        echo "" >&2
+        echo "Run the following in this repository to set your identity:" >&2
+        echo "  git config --local user.name \"Your Name\"" >&2
+        echo "  git config --local user.email \"your@email\"" >&2
+        echo "" >&2
+        exit 1
+    fi
+fi
+
+# Fall through to repository-local hook if it exists
+if [ "${exec_local_hook:-}" = true ]; then
+    LOCAL_HOOK="$(git rev-parse --git-dir)/hooks/pre-commit"
+    if [ -x "$LOCAL_HOOK" ]; then
+        exec "$LOCAL_HOOK" "$@"
+    fi
+fi

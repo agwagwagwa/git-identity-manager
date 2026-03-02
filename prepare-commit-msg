@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Global prepare-commit-msg hook
+# 1. Strips all Co-authored-by trailers from commit messages
+# 2. If $AGENT is set, adds a Co-authored-by trailer for the agent
+#
+# Arguments (from git):
+#   $1 - commit message file
+#   $2 - source of the commit message (message, template, merge, squash, commit)
+#   $3 - commit SHA (when source is "commit", i.e. amend)
+
+set -euo pipefail
+
+COMMIT_MSG_FILE="$1"
+
+# Strip all existing Co-authored-by lines
+# Use a temp file to avoid issues with in-place editing
+TMPFILE="$(mktemp)"
+trap 'rm -f "$TMPFILE"' EXIT
+
+# Remove Co-authored-by lines and any trailing blank lines they leave behind
+grep -vi '^Co-authored-by:' "$COMMIT_MSG_FILE" > "$TMPFILE" || true
+
+# Trim trailing blank lines
+while [ -s "$TMPFILE" ] && [ "$(tail -c 1 "$TMPFILE" | wc -l)" -eq 1 ] && [ -z "$(tail -n 1 "$TMPFILE")" ]; do
+    # Remove last empty line
+    head -n -1 "$TMPFILE" > "${TMPFILE}.2" && mv "${TMPFILE}.2" "$TMPFILE"
+done
+
+# Add agent Co-authored-by if $AGENT is set
+if [ -n "${AGENT:-}" ]; then
+    if [ "$AGENT" = "1" ]; then
+        AGENT_NAME="OpenCode (Unknown Agent)"
+    else
+        AGENT_NAME="$AGENT"
+    fi
+
+    # Ensure there's a blank line before the trailer
+    echo "" >> "$TMPFILE"
+    echo "Co-authored-by: ${AGENT_NAME} <agent@placeholder>" >> "$TMPFILE"
+fi
+
+# Ensure file ends with a newline
+if [ -s "$TMPFILE" ]; then
+    # Add trailing newline if missing
+    if [ "$(tail -c 1 "$TMPFILE" | wc -l)" -eq 0 ]; then
+        echo "" >> "$TMPFILE"
+    fi
+fi
+
+mv "$TMPFILE" "$COMMIT_MSG_FILE"
+
+# Fall through to repository-local hook if it exists
+LOCAL_HOOK="$(git rev-parse --git-dir)/hooks/prepare-commit-msg"
+if [ -x "$LOCAL_HOOK" ]; then
+    exec "$LOCAL_HOOK" "$@"
+fi
